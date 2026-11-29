@@ -50,6 +50,9 @@ test("versioned selector registry matches anonymized multilingual fixtures", asy
   assert.equal(matchesAny(sources, "sources.addButton"), true);
   assert.equal(matchesAny(sources, "sources.dialog"), true);
   assert.equal(matchesAny(sources, "sources.contentInput"), true);
+  // The scoped dialog anchor must skip the hidden emoji-keyboard decoy that also has role="dialog".
+  const scoped = sources.querySelector(selectorCandidates("sources.dialog")[0]);
+  assert.equal(scoped?.tagName.toLowerCase(), "mat-dialog-container");
 
   const studio = await fixture("notebook-studio-de.html");
   assert.equal(matchesAny(studio, "studio.audioOverview"), true);

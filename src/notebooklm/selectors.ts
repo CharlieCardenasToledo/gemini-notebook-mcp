@@ -23,14 +23,14 @@
  *      breaks if a locale is missing because the class/icon anchors fire
  *      first.
  *
- * Last verified: 2026-05 against the live notebooklm.google.com layout
- * (DE, EN locales).
+ * Last verified: 2026-11-29 against the live notebook.google.com layout
+ * ("Gemini Notebook", ES locale).
  */
 
 import type { Page } from "patchright";
 import { UiChangedError } from "../errors.js";
 
-export const NOTEBOOK_UI_SELECTOR_VERSION = "2026.07.4";
+export const NOTEBOOK_UI_SELECTOR_VERSION = "2026.11.1";
 
 export const Selectors = {
   auth: {
@@ -205,16 +205,19 @@ export const Selectors = {
     /**
      * Real Material modal. `[role="dialog"]` is set by Angular synchronously
      * the moment the modal mounts — race-free against the `.mdc-dialog--open`
-     * animation class and resistant to Material-UI version bumps. Avoid
-     * `.cdk-overlay-pane` (matches every dropdown / emoji picker / menu).
+     * animation class and resistant to Material-UI version bumps. It MUST be
+     * scoped to `.cdk-overlay-container`: since the 2026-11 "Gemini Notebook"
+     * layout a hidden `emoji-keyboard__container` with `role="dialog"` sits
+     * earlier in the DOM, so a bare `[role="dialog"]` + `.first()` resolves to
+     * it and every lookup inside the add-source dialog fails.
      */
-    overlayPane: '[role="dialog"]',
-    overlayInput: '[role="dialog"] input[type="text"]:not([readonly])',
-    overlayTextarea: '[role="dialog"] textarea',
+    overlayPane: '.cdk-overlay-container [role="dialog"]',
+    overlayInput: '.cdk-overlay-container [role="dialog"] input[type="text"]:not([readonly])',
+    overlayTextarea: '.cdk-overlay-container [role="dialog"] textarea',
     contentInput: [
-      '[role="dialog"] textarea',
-      '[role="dialog"] input[type="text"]:not([readonly])',
-      '[role="dialog"] textarea:not(.query-box-input):not(.query-box-textarea)',
+      '.cdk-overlay-container [role="dialog"] textarea',
+      '.cdk-overlay-container [role="dialog"] input[type="text"]:not([readonly])',
+      '.cdk-overlay-container [role="dialog"] textarea:not(.query-box-input):not(.query-box-textarea)',
     ],
     titleInput: [
       'input[placeholder*="title" i]',
@@ -230,6 +233,10 @@ export const Selectors = {
      */
     sourceTypeUrl: [
       // Icon-anchored (language-free) — primary path.
+      // 2026-11 "Gemini Notebook" layout: `.source-action-button` + `link_2` icon.
+      'button.source-action-button:has(mat-icon:text-is("link_2"))',
+      'button.source-action-button:has(mat-icon:text-is("video_youtube")):has(mat-icon:text-is("link_2"))',
+      'button.source-action-button:has-text("Sitios web")',
       'button.drop-zone-icon-button:has(mat-icon:text-is("link"))',
       // Visible-text fallbacks for the eight major locales.
       'button.drop-zone-icon-button:has-text("Websites")',
@@ -244,6 +251,7 @@ export const Selectors = {
     ],
     sourceTypeText: [
       // Icon-anchored (language-free) — primary path.
+      'button.source-action-button:has(mat-icon:text-is("content_paste"))',
       'button.drop-zone-icon-button:has(mat-icon:text-is("content_paste"))',
       // Visible-text fallbacks for major locales.
       'button.drop-zone-icon-button:has-text("Kopierter Text")',
@@ -259,11 +267,14 @@ export const Selectors = {
       '[data-type="text"]',
     ],
     sourceTypeYoutube: [
+      // In the 2026-11 layout YouTube shares the "Websites" button (link_2 + video_youtube).
+      'button.source-action-button:has(mat-icon:text-is("video_youtube"))',
       "button.drop-zone-icon-button:has(mat-icon.youtube-icon)",
       'button.drop-zone-icon-button:has(mat-icon:text-is("video_youtube"))',
     ],
     sourceTypeFile: [
       'input[type="file"]',
+      'button.source-action-button:has(mat-icon:text-is("upload"))',
       'button.drop-zone-icon-button:has(mat-icon:text-is("upload"))',
       'button.drop-zone-icon-button:has-text("Dateien hochladen")',
       'button.drop-zone-icon-button:has-text("Upload sources")',
@@ -280,6 +291,10 @@ export const Selectors = {
      */
     insertConfirm: [
       // Class-anchored (language-free).
+      // 2026-11 layout: unelevated primary button, disabled until the field has text.
+      'button.mdc-button--unelevated.mat-primary:has-text("Insertar")',
+      'button.mdc-button--unelevated:has-text("Insertar")',
+      'button.mdc-button--unelevated:has-text("Insert")',
       'button.mdc-button--raised:has-text("Insert")',
       'button.mat-flat-button:has-text("Insert")',
       'button[color="primary"]:has-text("Insert")',
@@ -310,7 +325,7 @@ export const Selectors = {
       'button:has-text("Add")',
       'button:has-text("Submit")',
       'button[type="submit"]',
-      '[role="dialog"] .mdc-dialog__actions button:not(:has-text("Cancel")):not(:has-text("Close")):not(:has-text("Schließen")):not(:has-text("Annuler")):not(:has-text("Cancelar")):not(:has-text("Annulla")):not(:has-text("Annuleren")):not(:has-text("キャンセル"))',
+      '.cdk-overlay-container [role="dialog"] .mdc-dialog__actions button:not(:has-text("Cancel")):not(:has-text("Close")):not(:has-text("Schließen")):not(:has-text("Annuler")):not(:has-text("Cancelar")):not(:has-text("Annulla")):not(:has-text("Annuleren")):not(:has-text("キャンセル"))',
     ],
   },
 
@@ -341,7 +356,10 @@ export const Selectors = {
      */
     audioOverviewButton: [
       // Icon-anchored (language-free) — primary path.
+      '.create-artifact-button-container:has(mat-icon:text-is("audio_spark"))',
       '.create-artifact-button-container:has(mat-icon:text-is("audio_magic_eraser"))',
+      '[role="button"]:has(mat-icon:text-is("audio_spark"))',
+      'button:has(mat-icon:text-is("audio_spark"))',
       '[role="button"]:has(mat-icon:text-is("audio_magic_eraser"))',
       // Locale-bound aria-labels for the eight major locales.
       '[role="button"][aria-label*="audio-zusammenfassung" i]',

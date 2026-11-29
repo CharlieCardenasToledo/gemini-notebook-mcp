@@ -5,6 +5,24 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.4.1] - 2026-11-29
+
+### Fixed
+
+- Fixed `UI_CHANGED: sources.insertConfirm` (and the same failure in other dialog lookups) after NotebookLM was renamed Gemini Notebook. A hidden `emoji-keyboard__container` with `role="dialog"` now sits earlier in the DOM than the real Material modal, so `[role="dialog"]` + `.first()` resolved to the emoji picker and the Insert button was searched inside it. The dialog anchors are now scoped to `.cdk-overlay-container`.
+- Source-type buttons in the add-source dialog moved from `.drop-zone-icon-button` to `.source-action-button`, and the website icon changed from `link` to `link_2` (shared with YouTube). Both layouts are matched.
+- The Insert button is now `mdc-button--unelevated` (disabled until the field has text) instead of `mdc-button--raised`.
+- The Studio Audio Overview card icon changed from `audio_magic_eraser` to `audio_spark`. Both are matched.
+
+### Changed
+
+- Selector registry version `2026.11.1`, verified live on 2026-11-29 against `notebook.google.com` (Spanish locale).
+- The sources fixture now reproduces the emoji-picker decoy so the regression is covered by `tests/selectors.test.ts`.
+
+### Notes
+
+- Studio now offers slides, video overview, mind map, reports, flashcards, quiz and infographic besides audio, and the add-source dialog offers web search (Fast Research), Play Books, textbooks and Drive. These are not automated yet; `generate_artifact` still supports `audio_overview` only.
+
 ## [2.4.0] - 2026-10-15
 
 ### Added

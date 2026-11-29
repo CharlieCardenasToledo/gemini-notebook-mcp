@@ -3,9 +3,19 @@
   <body>
     <button class="add-source-button" aria-label="Añadir fuente"></button>
     <div class="cover-subtitle-source-count">3 fuentes</div>
-    <div role="dialog">
-      <textarea></textarea>
-      <button class="mdc-button--raised">Insertar</button>
+    <!-- Decoy present in the 2026-11 layout: a hidden emoji picker with role="dialog" sits before the real modal. -->
+    <div class="emoji-keyboard__container emoji-keyboard" role="dialog" style="display: none"></div>
+    <div class="cdk-overlay-container">
+      <mat-dialog-container class="mat-mdc-dialog-container mdc-dialog" role="dialog">
+        <button class="mdc-button source-action-button">
+          <mat-icon>link_2</mat-icon><mat-icon>video_youtube</mat-icon>Sitios web
+        </button>
+        <button class="mdc-button source-action-button">
+          <mat-icon>content_paste</mat-icon>Texto copiado
+        </button>
+        <textarea aria-label="Ingresar URLs"></textarea>
+        <button class="mdc-button mdc-button--unelevated mat-primary" disabled>Insertar</button>
+      </mat-dialog-container>
     </div>
   </body>
 </html>
