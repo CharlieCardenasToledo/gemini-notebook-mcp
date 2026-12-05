@@ -52,8 +52,8 @@ export class CliHandler {
     }
 
     if (key === "profile") {
-      if (!["minimal", "standard", "full"].includes(value)) {
-        throw new Error("Invalid profile. Allowed: minimal, standard, full");
+      if (!["minimal", "standard", "service", "full"].includes(value)) {
+        throw new Error("Invalid profile. Allowed: minimal, standard, service, full");
       }
       await this.settingsManager.saveSettings({ profile: value as ProfileName });
       console.log(`✅ Profile set to: ${value}`);
@@ -104,13 +104,14 @@ Usage: npx notebooklm-mcp config <command> [args]
 
 Commands:
   config get                       Show current configuration
-  config set profile <name>        Set profile (minimal, standard, full)
+  config set profile <name>        Set profile (minimal, standard, service, full)
   config set disabled-tools <list> Set disabled tools (comma-separated)
   config reset                     Reset to default settings
 
 Profiles:
   minimal   Essential read-only tools (low token usage)
   standard  Read + Library management
+  service   Unattended service: questions, sources, readiness (no auth/cleanup)
   full      All tools enabled
     `);
   }

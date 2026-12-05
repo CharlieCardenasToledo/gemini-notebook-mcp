@@ -37,6 +37,49 @@ export class OperationCancelledError extends Error {
   }
 }
 
+/**
+ * Turn lifecycle for ask_question. Only a turn that never reached
+ * submitted may be retried automatically; any later failure must be
+ * reported, never silently re-sent.
+ */
+export type TurnState =
+  | "not_submitted"
+  | "submitted"
+  | "answer_observed"
+  | "citations_extracted"
+  | "completed";
+
+/**
+ * NotebookLM accepted the question, but its answer could not be observed or
+ * recovered. Re-sending could duplicate the turn (and spend quota twice), so
+ * the caller must decide explicitly whether to retry the whole job.
+ */
+export class SubmissionIndeterminateError extends Error {
+  readonly code = "SUBMISSION_INDETERMINATE";
+
+  constructor(
+    public readonly turnState: TurnState,
+    reason: string,
+    options?: { cause?: unknown }
+  ) {
+    super(
+      `SUBMISSION_INDETERMINATE: the question was submitted to NotebookLM but its outcome is unknown (${reason}). It was not re-sent.`,
+      options
+    );
+    this.name = "SubmissionIndeterminateError";
+  }
+}
+
+export class PolicyDeniedError extends Error {
+  constructor(
+    public readonly code: "TOOL_NOT_ALLOWED" | "NOTEBOOK_NOT_ALLOWED",
+    message: string
+  ) {
+    super(`${code}: ${message}`);
+    this.name = "PolicyDeniedError";
+  }
+}
+
 export type ErrorCode =
   | "AUTH_REQUIRED"
   | "PROFILE_LOCKED"
@@ -49,6 +92,10 @@ export type ErrorCode =
   | "CANCELLED"
   | "INVALID_ARGUMENT"
   | "OUTPUT_PATH_DENIED"
+  | "SUBMISSION_INDETERMINATE"
+  | "QUEUE_FULL"
+  | "TOOL_NOT_ALLOWED"
+  | "NOTEBOOK_NOT_ALLOWED"
   | "INTERNAL_ERROR";
 
 export interface StructuredToolError {
@@ -65,6 +112,26 @@ export function classifyError(error: unknown): StructuredToolError {
       ? String((error as { code?: unknown }).code)
       : "";
   const candidate = `${explicitCode} ${message}`;
+
+  if (/SUBMISSION_INDETERMINATE/.test(candidate)) {
+    return {
+      code: "SUBMISSION_INDETERMINATE",
+      message,
+      retryable: false,
+      recommended_action:
+        "Do not resend automatically. Retry the whole job explicitly; the next question on this notebook starts from a cleared conversation.",
+    };
+  }
+  if (/TOOL_NOT_ALLOWED|NOTEBOOK_NOT_ALLOWED/.test(candidate)) {
+    return {
+      code: /TOOL_NOT_ALLOWED/.test(candidate) ? "TOOL_NOT_ALLOWED" : "NOTEBOOK_NOT_ALLOWED",
+      message,
+      retryable: false,
+    };
+  }
+  if (/QUEUE_FULL/.test(candidate)) {
+    return { code: "QUEUE_FULL", message, retryable: true };
+  }
 
   if (/CANCELLED|canceled|cancelled|aborted/i.test(candidate)) {
     return { code: "CANCELLED", message, retryable: false };

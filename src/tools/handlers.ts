@@ -20,7 +20,11 @@ import { resolveOutputDirectory } from "../notebooklm/audio.js";
 import { CONFIG, applyBrowserOptions, withRuntimeConfig, type BrowserOptions } from "../config.js";
 import { hashLogValue, log } from "../utils/logger.js";
 import type { AskQuestionResult, ToolResult, ProgressCallback } from "../types.js";
-import { RateLimitError } from "../errors.js";
+import { RateLimitError, classifyError, type TurnState } from "../errors.js";
+import { NotebookOperationCoordinator } from "../coordination/operation-coordinator.js";
+import { createTurnTracker } from "../session/browser-session.js";
+import { randomUUID } from "node:crypto";
+import { existsSync } from "node:fs";
 import { CleanupManager } from "../utils/cleanup-manager.js";
 import { applyAiMarker, PROVENANCE } from "../utils/disclaimer.js";
 import {
@@ -49,8 +53,14 @@ function followUpReminderEnabled(): boolean {
   return lower === "true" || lower === "1" || lower === "yes";
 }
 
-function isAnswerTimeout(error: unknown): error is Error {
-  return error instanceof Error && /timeout waiting for response/i.test(error.message);
+/**
+ * A fresh-session retry is allowed only while NotebookLM never received the
+ * turn, and only for transient browser failures.
+ */
+export function isSafeToRetryBeforeSubmission(error: unknown, state: TurnState): boolean {
+  if (state !== "not_submitted") return false;
+  const { code } = classifyError(error);
+  return code === "TIMEOUT" || code === "BROWSER_CRASHED";
 }
 
 const EMOJI_PATTERN = /[\p{Extended_Pictographic}\u{FE0F}\u{200D}]/gu;
@@ -79,33 +89,26 @@ export function truncateAnswer(text: string, max: number): string {
  * MCP Tool Handlers
  */
 export class ToolHandlers {
-  private notebookQueues = new Map<string, Promise<unknown>>();
-
-  private async runInNotebookQueue<T>(key: string, operation: () => Promise<T>): Promise<T> {
-    const previous = this.notebookQueues.get(key) ?? Promise.resolve();
-    const run = previous.then(operation, operation);
-    const tail = run.catch(() => undefined);
-    this.notebookQueues.set(key, tail);
-    try {
-      return await run;
-    } finally {
-      if (this.notebookQueues.get(key) === tail) this.notebookQueues.delete(key);
-    }
-  }
-
   private sessionManager: SessionManager;
   private authManager: AuthManager;
   private library: NotebookLibrary;
   private cleanupManager: CleanupManager;
   private ownerId: string;
   private artifactStore: ArtifactStore;
+  /**
+   * Shared by every protocol connection of this process. Browser tools are
+   * serialised by the dispatcher (index.ts) through `coordinator.run`; the
+   * handlers use it only for dirty-notebook bookkeeping and readiness.
+   */
+  readonly coordinator: NotebookOperationCoordinator;
 
   constructor(
     sessionManager: SessionManager,
     authManager: AuthManager,
     library: NotebookLibrary,
     ownerId = "local-stdio-client",
-    artifactStore = new ArtifactStore()
+    artifactStore = new ArtifactStore(),
+    coordinator = new NotebookOperationCoordinator()
   ) {
     this.sessionManager = sessionManager;
     this.authManager = authManager;
@@ -113,6 +116,7 @@ export class ToolHandlers {
     this.cleanupManager = new CleanupManager();
     this.ownerId = ownerId;
     this.artifactStore = artifactStore;
+    this.coordinator = coordinator;
   }
 
   /**
@@ -129,6 +133,7 @@ export class ToolHandlers {
       source_format?: "none" | "inline" | "footnotes" | "json";
       clean?: boolean;
       max_length?: number;
+      fresh_conversation?: boolean;
     },
     sendProgress?: ProgressCallback,
     signal?: AbortSignal
@@ -143,7 +148,11 @@ export class ToolHandlers {
       show_browser,
       browser_options,
       source_format = "none",
+      fresh_conversation = false,
     } = args;
+    // Progress of the most recent attempt; read after a failure to decide
+    // whether a retry is safe and to report how far the turn got.
+    let lastTurn = createTurnTracker();
 
     log.info(`🔧 [TOOL] ask_question called`);
     log.info(`  Question characters: ${question.length}`);
@@ -198,115 +207,131 @@ export class ToolHandlers {
         overrideHeadless = show_browser;
       }
 
-      // One question at a time per notebook: parallel tabs on the same
-      // notebook block each other and end in TIMEOUT.
-      const queueKey = resolvedNotebookUrl ?? "__default__";
-      return await this.runInNotebookQueue(queueKey, () =>
-        withRuntimeConfig(effectiveConfig, async () => {
-          const askWithSession = async (sessionId: string | undefined) => {
-            // Get or create session (with headless override to handle mode changes)
-            const created = await this.sessionManager.getOrCreateSession(
-              sessionId,
-              resolvedNotebookUrl,
-              overrideHeadless,
-              this.ownerId
-            );
+      // Browser exclusion across every MCP connection is provided by the
+      // shared coordinator in the dispatcher; see index.ts.
+      return await withRuntimeConfig(effectiveConfig, async () => {
+        const askWithSession = async (sessionId: string | undefined) => {
+          // Get or create session (with headless override to handle mode changes)
+          const created = await this.sessionManager.getOrCreateSession(
+            sessionId,
+            resolvedNotebookUrl,
+            overrideHeadless,
+            this.ownerId
+          );
+          const notebookKey = created.notebookUrl;
 
-            // Progress: Asking question
-            await sendProgress?.("Asking question to NotebookLM...", 2, 5);
-
-            try {
-              // Asking and citation extraction share one per-session lock so a
-              // concurrent follow-up cannot disturb the citation panel.
-              const extracted = await created.askAndExtractCitations(
-                question,
-                source_format,
-                sendProgress,
-                signal
-              );
-              return { session: created, citationResult: extracted };
-            } catch (error) {
-              if (isAnswerTimeout(error)) {
-                // A timed-out session is unusable and keeps counting against
-                // the session limit; release it right away.
-                await this.sessionManager
-                  .closeSession(created.sessionId, this.ownerId)
-                  .catch(() => false);
-              }
-              throw error;
-            }
-          };
-
-          let outcome: Awaited<ReturnType<typeof askWithSession>>;
-          try {
-            outcome = await askWithSession(session_id);
-          } catch (error) {
-            if (!isAnswerTimeout(error) || signal?.aborted) throw error;
-            log.warning("  ⏱️  Answer timed out; retrying once with a fresh session");
-            try {
-              outcome = await askWithSession(undefined);
-            } catch (retryError) {
-              if (isAnswerTimeout(retryError)) {
-                const stats = this.sessionManager.getStats(this.ownerId);
-                throw new Error(
-                  `${retryError.message} (retried once with a fresh session). ` +
-                    `Open sessions: ${stats.active_sessions}/${stats.max_sessions}. ` +
-                    "Use close_session or list_sessions to free stuck sessions, and ask a shorter, single-claim question.",
-                  { cause: retryError }
-                );
-              }
-              throw retryError;
-            }
+          // NotebookLM keeps one server-side conversation per notebook that is
+          // shared by every tab. Clear it when the caller asks for isolation or
+          // when an earlier turn was abandoned after submission (its late
+          // answer must not be captured by this job).
+          let conversationCleared = false;
+          if (fresh_conversation || this.coordinator.isDirty(notebookKey)) {
+            await sendProgress?.("Starting a verified clean conversation...", 2, 5);
+            await created.reset(signal);
+            this.coordinator.markClean(notebookKey);
+            conversationCleared = true;
           }
-          const { session, citationResult } = outcome;
-          const baseAnswer = citationResult.formattedAnswer;
 
-          const cleaned = clean ? cleanAnswer(baseAnswer) : baseAnswer;
-          const trimmed = (max_length ? truncateAnswer(cleaned, max_length) : cleaned).trimEnd();
-          const withReminder = followUpReminderEnabled()
-            ? `${trimmed}${FOLLOW_UP_REMINDER}`
-            : trimmed;
-          const answer = applyAiMarker(withReminder);
+          // Progress: Asking question
+          await sendProgress?.("Asking question to NotebookLM...", 2, 5);
 
-          // Get session info
-          const sessionInfo = session.getInfo();
+          lastTurn = createTurnTracker();
+          const turn = lastTurn;
+          try {
+            // Asking and citation extraction share one per-session lock so a
+            // concurrent follow-up cannot disturb the citation panel.
+            const extracted = await created.askAndExtractCitations(
+              question,
+              source_format,
+              sendProgress,
+              signal,
+              turn
+            );
+            return { session: created, citationResult: extracted, conversationCleared };
+          } catch (error) {
+            if (turn.state !== "not_submitted") {
+              // Unknown or abandoned turn: the next question on this notebook
+              // must start from a cleared conversation.
+              this.coordinator.markDirty(notebookKey);
+              await this.sessionManager
+                .closeSession(created.sessionId, this.ownerId)
+                .catch(() => false);
+            }
+            throw error;
+          }
+        };
 
-          const result: AskQuestionResult = {
-            status: "success",
-            question,
-            answer,
-            session_id: session.sessionId,
-            notebook_url: session.notebookUrl,
-            ...(usedNotebook && { notebook_id: usedNotebook.id, notebook_name: usedNotebook.name }),
-            session_info: {
-              age_seconds: sessionInfo.age_seconds,
-              message_count: sessionInfo.message_count,
-              last_activity: sessionInfo.last_activity,
-            },
-            _provenance: PROVENANCE,
-            source_format,
-            ...(citationResult.citations.length > 0 && { sources: citationResult.citations }),
-          };
+        let outcome: Awaited<ReturnType<typeof askWithSession>>;
+        try {
+          outcome = await askWithSession(session_id);
+        } catch (error) {
+          // Only a turn that never reached NotebookLM may be retried, and only
+          // for transient browser failures. Never re-send a submitted turn.
+          if (!isSafeToRetryBeforeSubmission(error, lastTurn.state) || signal?.aborted) {
+            throw error;
+          }
+          log.warning("  ♻️  Question was not submitted; retrying once with a fresh session");
+          outcome = await askWithSession(undefined);
+        }
+        const { session, citationResult, conversationCleared } = outcome;
+        const baseAnswer = citationResult.formattedAnswer;
 
-          // Progress: Complete
-          await sendProgress?.("Question answered successfully!", 5, 5);
+        const cleaned = clean ? cleanAnswer(baseAnswer) : baseAnswer;
+        const trimmed = (max_length ? truncateAnswer(cleaned, max_length) : cleaned).trimEnd();
+        const withReminder = followUpReminderEnabled()
+          ? `${trimmed}${FOLLOW_UP_REMINDER}`
+          : trimmed;
+        const answer = applyAiMarker(withReminder);
 
-          log.success(`✅ [TOOL] ask_question completed successfully`);
-          return {
-            success: true,
-            data: result,
-          };
-        })
-      );
+        // Get session info
+        const sessionInfo = session.getInfo();
+
+        const result: AskQuestionResult = {
+          status: "success",
+          question,
+          answer,
+          // Same content without the AI marker or follow-up reminder, for
+          // programmatic consumers that validate the answer against a schema.
+          answer_text: trimmed,
+          turn_id: randomUUID(),
+          turn_state: "completed",
+          conversation_cleared: conversationCleared,
+          session_id: session.sessionId,
+          notebook_url: session.notebookUrl,
+          ...(usedNotebook && { notebook_id: usedNotebook.id, notebook_name: usedNotebook.name }),
+          session_info: {
+            age_seconds: sessionInfo.age_seconds,
+            message_count: sessionInfo.message_count,
+            last_activity: sessionInfo.last_activity,
+          },
+          _provenance: PROVENANCE,
+          source_format,
+          ...(citationResult.citations.length > 0 && { sources: citationResult.citations }),
+        };
+
+        // Progress: Complete
+        await sendProgress?.("Question answered successfully!", 5, 5);
+
+        log.success(`✅ [TOOL] ask_question completed successfully`);
+        return {
+          success: true,
+          data: result,
+        };
+      });
     } catch (error) {
       const errorMessage = error instanceof Error ? error.message : String(error);
+      const turnState: TurnState = lastTurn.state;
 
       // Special handling for rate limit errors
       if (error instanceof RateLimitError || errorMessage.toLowerCase().includes("rate limit")) {
         log.error(`🚫 [TOOL] Rate limit detected`);
+        const message =
+          "NotebookLM reported a rate or quota limit. Limits vary by account and plan.";
         return {
           success: false,
-          error: "NotebookLM reported a rate or quota limit. Limits vary by account and plan.",
+          error: message,
+          error_details: classifyError(new RateLimitError(message)),
+          turn_state: turnState,
         };
       }
 
@@ -314,6 +339,8 @@ export class ToolHandlers {
       return {
         success: false,
         error: errorMessage,
+        error_details: classifyError(error),
+        turn_state: turnState,
       };
     }
   }
@@ -541,6 +568,123 @@ export class ToolHandlers {
         error: errorMessage,
       };
     }
+  }
+
+  /**
+   * Handle get_readiness tool.
+   *
+   * Liveness (the process answers) is `/healthz`; this is readiness: can a
+   * service job run right now? The notebook check opens the notebook page and
+   * verifies authentication plus a visible chat input without submitting
+   * anything. The dispatcher runs it inside the shared coordinator.
+   */
+  async handleGetReadiness(
+    args: { notebook_id?: string; check_notebook?: boolean; include_sources?: boolean },
+    signal?: AbortSignal
+  ): Promise<
+    ToolResult<{
+      ready: boolean;
+      checks: Array<{ name: string; ok: boolean; detail?: string; code?: string }>;
+      queue: ReturnType<NotebookOperationCoordinator["snapshot"]>;
+      notebook_id: string | null;
+      sources?: { total: number; ready: number; indexing: number; error: number; unknown: number };
+    }>
+  > {
+    const { notebook_id, check_notebook = true, include_sources = false } = args;
+    log.info(`🔧 [TOOL] get_readiness called`);
+    const checks: Array<{ name: string; ok: boolean; detail?: string; code?: string }> = [];
+
+    const profilePresent = existsSync(CONFIG.chromeProfileDir);
+    checks.push({
+      name: "browser_profile",
+      ok: profilePresent,
+      ...(!profilePresent && { detail: "Persistent Chrome profile directory not found" }),
+    });
+    const authStatePresent = await this.authManager.hasSavedState().catch(() => false);
+    // A missing backup is informative only: the persistent profile may still
+    // hold a valid Google session, which the notebook check proves.
+    checks.push({ name: "auth_backup", ok: true, detail: authStatePresent ? "present" : "absent" });
+
+    let notebookId: string | null = notebook_id ?? null;
+    let notebookUrl: string | undefined;
+    if (notebook_id) {
+      const notebook = this.library.getNotebook(notebook_id);
+      if (!notebook) {
+        checks.push({ name: "notebook_registered", ok: false, detail: "Not in library" });
+      } else {
+        notebookUrl = notebook.url;
+        checks.push({ name: "notebook_registered", ok: true });
+      }
+    } else {
+      const active = this.library.getActiveNotebook();
+      notebookId = active?.id ?? null;
+      notebookUrl = active?.url;
+      checks.push({
+        name: "notebook_registered",
+        ok: Boolean(active),
+        ...(!active && { detail: "No notebook_id given and no active notebook" }),
+      });
+    }
+
+    let sources:
+      | { total: number; ready: number; indexing: number; error: number; unknown: number }
+      | undefined;
+    if (check_notebook && notebookUrl) {
+      let sessionId: string | undefined;
+      try {
+        const session = await this.sessionManager.getOrCreateSession(
+          undefined,
+          notebookUrl,
+          undefined,
+          this.ownerId
+        );
+        sessionId = session.sessionId;
+        const probe = await session.verifyReady(signal);
+        checks.push({
+          name: "notebook_access",
+          ok: probe.chat_input_visible,
+          ...(!probe.chat_input_visible && {
+            code: "UI_CHANGED",
+            detail: "Chat input not visible",
+          }),
+        });
+        if (include_sources) {
+          const list = await session.listSources(signal);
+          sources = { total: list.length, ready: 0, indexing: 0, error: 0, unknown: 0 };
+          for (const source of list) sources[source.status]++;
+          checks.push({
+            name: "sources_indexed",
+            ok: list.length > 0 && sources.ready === list.length,
+            detail: `${sources.ready}/${list.length} ready`,
+          });
+        }
+      } catch (error) {
+        const details = classifyError(error);
+        checks.push({
+          name: "notebook_access",
+          ok: false,
+          code: details.code,
+          detail: details.message,
+        });
+      } finally {
+        if (sessionId) {
+          await this.sessionManager.closeSession(sessionId, this.ownerId).catch(() => false);
+        }
+      }
+    }
+
+    const ready = checks.every((check) => check.ok);
+    log.success(`✅ [TOOL] get_readiness completed (ready=${ready})`);
+    return {
+      success: true,
+      data: {
+        ready,
+        checks,
+        queue: this.coordinator.snapshot(),
+        notebook_id: notebookId,
+        ...(sources && { sources }),
+      },
+    };
   }
 
   /**

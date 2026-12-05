@@ -45,6 +45,14 @@ export interface Config {
    * `browser_options.timeout_ms`.
    */
   answerTimeoutMs: number;
+  /**
+   * Extra time spent looking for the answer of an already-submitted turn on
+   * the same page before declaring the outcome indeterminate. The question is
+   * never re-sent once NotebookLM accepted it.
+   */
+  answerRecoveryMs: number;
+  /** Maximum browser operations waiting behind the running one. */
+  maxQueuedOperations: number;
   browserLocale: string;
   browserTimezone: string;
   viewport: { width: number; height: number };
@@ -105,6 +113,8 @@ const DEFAULTS: Config = {
   headless: true,
   browserTimeout: 30000,
   answerTimeoutMs: 600000, // 10 minutes — was hardcoded 120 s (issue #14)
+  answerRecoveryMs: 60000,
+  maxQueuedOperations: 32,
   browserLocale: systemIntl.locale || "en-US",
   browserTimezone: systemIntl.timeZone || "UTC",
   // CRITICAL: NotebookLM switches to a tab-based mobile layout below
@@ -233,6 +243,16 @@ function applyEnvOverrides(config: Config): Config {
       process.env.ANSWER_TIMEOUT_MS,
       config.answerTimeoutMs,
       MAX_NODE_TIMER_DELAY_MS
+    ),
+    answerRecoveryMs: parsePositiveInteger(
+      process.env.NOTEBOOKLM_ANSWER_RECOVERY_MS,
+      config.answerRecoveryMs,
+      MAX_NODE_TIMER_DELAY_MS
+    ),
+    maxQueuedOperations: parsePositiveInteger(
+      process.env.NOTEBOOKLM_MAX_QUEUED_OPERATIONS,
+      config.maxQueuedOperations,
+      1000
     ),
     browserLocale: process.env.BROWSER_LOCALE || config.browserLocale,
     browserTimezone: process.env.BROWSER_TIMEZONE || config.browserTimezone,

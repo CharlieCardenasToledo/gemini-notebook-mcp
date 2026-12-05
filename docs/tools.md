@@ -25,6 +25,9 @@ Ask a question against a notebook. Reuses an existing browser session when `sess
 | `notebook_id` | string | no | Library notebook ID. Falls back to active notebook. |
 | `notebook_url` | string | no | Ad-hoc NotebookLM URL. Overrides `notebook_id`. |
 | `source_format` | `none` \| `inline` \| `footnotes` \| `json` | no | Citation rendering. Default `none`. |
+| `fresh_conversation` | bool | no | v2.5. Clear the notebook's chat history and verify it is empty before asking. NotebookLM shares one conversation per notebook across tabs. |
+| `clean` | bool | no | Strip the "Thoughts" prefix, closing invitation and emojis. |
+| `max_length` | number | no | Truncate the answer (100–100000 characters). |
 | `show_browser` | bool | no | Shorthand for `browser_options.show`. |
 | `browser_options` | object | no | Per-call browser overrides — see [`docs/configuration.md`](./configuration.md#per-call-browser-options). |
 
@@ -48,6 +51,10 @@ Ask a question against a notebook. Reuses an existing browser session when `sess
   "status": "success",
   "question": "How does the OAuth refresh token rotation work?",
   "answer": "[AI-GENERATED ...] The refresh token is rotated each ...\n\nSources:\n[1] auth-spec.pdf — ...",
+  "answer_text": "The refresh token is rotated each ...\n\nSources:\n[1] auth-spec.pdf — ...",
+  "turn_id": "6f1c…",            // server-generated, v2.5
+  "turn_state": "completed",     // v2.5
+  "conversation_cleared": false, // v2.5
   "session_id": "ses_…",
   "notebook_url": "https://notebook.google.com/notebook/…",
   "session_info": {
@@ -83,6 +90,14 @@ Ask a question against a notebook. Reuses an existing browser session when `sess
 ```
 
 `sources` is omitted when `source_format=none` or when no citations were found. The camelCase fields remain for compatibility; v2.3 adds the structured snake_case fields. `extraction_status=partial` means the marker/name was detected but the excerpt panel could not be read within the shared eight-second budget.
+
+### Turn safety (v2.5)
+
+Each call advances through `not_submitted` → `submitted` → `answer_observed` → `citations_extracted` → `completed`. Failures report the state reached in `turn_state` together with `error_details`.
+
+- Before submission, a transient browser failure (`TIMEOUT`, `BROWSER_CRASHED`) is retried once on a fresh session.
+- After submission the question is **never typed again**. On answer timeout the server keeps looking for the turn's answer on the same page for `NOTEBOOKLM_ANSWER_RECOVERY_MS`. If it still cannot see it, the call fails with `SUBMISSION_INDETERMINATE` (`retryable: false`): retrying is the caller's explicit decision.
+- After an indeterminate or cancelled submitted turn, the notebook is marked and the next `ask_question` on it clears the conversation first (`conversation_cleared: true`), so a late answer cannot be attributed to another job.
 
 ---
 
@@ -449,6 +464,34 @@ cookie array. It is not proof that Google currently accepts those cookies.
 `authenticated` is therefore `null`; live authentication is checked when a
 browser-driven NotebookLM tool opens the service. A missing backup may produce a
 non-destructive tip, but never justifies `re_auth` or `cleanup_data` by itself.
+
+---
+
+## get_readiness — new in v2.5
+
+Readiness for service deployments. Runs in the shared browser queue.
+
+| Name | Type | Required | Notes |
+|---|---|---|---|
+| `notebook_id` | string | no | Library notebook id. Defaults to the active notebook. |
+| `check_notebook` | bool | no | Open the notebook and verify authentication plus a visible chat input. Default `true`. Never types or submits. |
+| `include_sources` | bool | no | Also count sources by indexing state. Default `false`. |
+
+```jsonc
+{
+  "ready": true,
+  "checks": [
+    { "name": "browser_profile", "ok": true },
+    { "name": "auth_backup", "ok": true, "detail": "present" },
+    { "name": "notebook_registered", "ok": true },
+    { "name": "notebook_access", "ok": true }
+  ],
+  "queue": { "principal": "default", "active": { "operation": "get_readiness", "running_ms": 812 }, "queued": 0, "max_queue": 32, "dirty_notebooks": 0, "completed": 14, "failed": 0 },
+  "notebook_id": "shuar-release-1"
+}
+```
+
+A failed `notebook_access` check carries the classified `code` (for example `AUTH_REQUIRED` or `UI_CHANGED`). For frequent probes use `GET /readyz` on the HTTP transport, which returns the queue snapshot without opening the browser.
 
 ---
 

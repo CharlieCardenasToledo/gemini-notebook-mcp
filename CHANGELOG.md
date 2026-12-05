@@ -5,6 +5,32 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.5.0] - 2026-12-05
+
+Service hardening for unattended consumers (one Google account serving a
+backend worker over Streamable HTTP).
+
+### Added
+
+- Shared `NotebookOperationCoordinator`: every browser tool runs in one FIFO queue per Google account across all MCP connections. Queued calls can be cancelled without running; the queue is bounded (`NOTEBOOKLM_MAX_QUEUED_OPERATIONS`, `QUEUE_FULL`).
+- `ask_question` turn lifecycle: `not_submitted`, `submitted`, `answer_observed`, `citations_extracted`, `completed`. Results carry `turn_state`, `turn_id`, `answer_text` (without the AI marker or reminder) and `conversation_cleared`.
+- `ask_question.fresh_conversation`: clears the notebook's chat history and verifies it is empty before asking.
+- `get_readiness` tool and `GET /readyz` endpoint. Neither submits a question; `/readyz` never touches the browser.
+- `service` tool profile, and `NOTEBOOKLM_ALLOWED_NOTEBOOKS` to restrict notebook-scoped tools to explicit library ids.
+- Error codes `SUBMISSION_INDETERMINATE`, `QUEUE_FULL`, `TOOL_NOT_ALLOWED`, `NOTEBOOK_NOT_ALLOWED`.
+
+### Changed
+
+- A submitted question is never re-sent. On answer timeout the server first recovers the turn on the same page (`NOTEBOOKLM_ANSWER_RECOVERY_MS`, default 60 s); if that fails it reports `SUBMISSION_INDETERMINATE`, closes the session and marks the notebook so the next question starts from a cleared conversation. The fresh-session retry now applies only to transient browser failures before submission.
+- Tool profiles are enforced at call time, not only in `tools/list`.
+- `ask_question` failures always include `error_details` and `turn_state`.
+- `reset_session` succeeds immediately when the conversation is already empty.
+- CI, publish and registry-smoke workflows pin `ubuntu-24.04`: `ubuntu-latest` moved to Ubuntu 26.04, where Patchright 1.56 cannot install Chromium.
+
+### Removed
+
+- The per-connection `notebookQueues` in `ToolHandlers`, superseded by the shared coordinator.
+
 ## [2.4.1] - 2026-11-29
 
 ### Fixed
