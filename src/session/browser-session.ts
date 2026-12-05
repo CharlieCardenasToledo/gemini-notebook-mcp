@@ -1028,14 +1028,29 @@ export class BrowserSession {
       await clearHistoryItem.click();
 
       // Some NotebookLM builds ask for confirmation; others clear directly.
-      await page.waitForTimeout(300);
-      const dialog = page.locator('[role="dialog"]').last();
-      if ((await dialog.count()) > 0 && (await dialog.isVisible().catch(() => false))) {
-        const confirmButton = dialog
-          .locator(joinAlt(Selectors.chat.clearHistoryConfirmButton))
-          .last();
-        await confirmButton.waitFor({ state: "visible", timeout: 5_000 });
-        await confirmButton.click();
+      // The confirmation dialog animates in well after the menu closes, so
+      // wait for a dialog that actually holds the confirm button instead of
+      // sampling once (a fixed 300 ms check missed it and nothing was cleared).
+      // NotebookLM also keeps hidden dialogs (source search) in the DOM, and
+      // locator.waitFor({state:"visible"}) on the chained confirm locator did
+      // not resolve in the live UI, so poll the candidates and click the
+      // first one that is actually visible.
+      const confirmCandidates = page
+        .locator('[role="dialog"]')
+        .getByRole("button", { name: Selectors.chat.clearHistoryConfirmName });
+      const confirmDeadline = Date.now() + 5_000;
+      let confirmed = false;
+      while (!confirmed && Date.now() < confirmDeadline) {
+        const total = await confirmCandidates.count();
+        for (let index = total - 1; index >= 0; index--) {
+          const candidate = confirmCandidates.nth(index);
+          if (await candidate.isVisible().catch(() => false)) {
+            await candidate.click();
+            confirmed = true;
+            break;
+          }
+        }
+        if (!confirmed) await page.waitForTimeout(200);
       }
 
       const clearDeadline = Date.now() + 15_000;
