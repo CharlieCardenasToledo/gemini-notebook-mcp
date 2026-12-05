@@ -7,6 +7,7 @@
  *
  *   POST /mcp        — JSON-RPC requests/responses
  *   GET  /healthz    — liveness probe (200 OK with version)
+ *   GET  /readyz     — queue and auth-backup snapshot; never touches the browser
  *
  * Multiple sessions are supported via the `Mcp-Session-Id` header — each
  * session keeps its own transport so concurrent clients don't tread on each
@@ -35,6 +36,11 @@ export interface HttpTransportOptions {
   maxBodyBytes?: number;
   /** Maximum concurrent MCP transports. Defaults to 32. */
   maxSessions?: number;
+  /**
+   * Lightweight readiness snapshot for `GET /readyz`. Must not touch the
+   * browser: probes run frequently and must never spend chat quota.
+   */
+  readiness?: () => Promise<Record<string, unknown>>;
   /** Connect callback invoked once per new session — wires the McpServer to the transport. */
   connect: (transport: StreamableHTTPServerTransport) => Promise<void>;
 }
@@ -150,6 +156,15 @@ async function handleRequest(
     res.end(
       JSON.stringify({ status: "ok", version: APP_VERSION, protocol: "mcp-streamable-http" })
     );
+    return;
+  }
+
+  if (url.pathname === "/readyz" && req.method === "GET") {
+    // Same bearer/host/origin checks as /mcp (applied above): queue state is
+    // operational data, not public. /healthz stays a bare liveness probe.
+    const snapshot = opts.readiness ? await opts.readiness() : {};
+    res.writeHead(200, { "Content-Type": "application/json", "Cache-Control": "no-store" });
+    res.end(JSON.stringify({ status: "ok", version: APP_VERSION, ...snapshot }));
     return;
   }
 

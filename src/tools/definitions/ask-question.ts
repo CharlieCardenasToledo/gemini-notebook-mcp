@@ -71,6 +71,14 @@ export const askQuestionTool: Tool = {
           "Truncate the returned answer to this many characters (100–100000). " +
           "Short single-claim questions are also the best way to avoid timeouts.",
       },
+      fresh_conversation: {
+        type: "boolean",
+        description:
+          "Clear the notebook's chat history and verify it is empty before " +
+          "asking (default: false). NotebookLM shares one conversation per " +
+          "notebook across tabs; services that need isolated turns should set " +
+          "this to true. The server also forces it after an abandoned turn.",
+      },
       show_browser: {
         type: "boolean",
         description:

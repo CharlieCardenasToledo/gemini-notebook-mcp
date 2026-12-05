@@ -13,7 +13,7 @@ import { log } from "./logger.js";
 import type { Tool } from "@modelcontextprotocol/sdk/types.js";
 import { z } from "zod";
 
-export type ProfileName = "minimal" | "standard" | "full";
+export type ProfileName = "minimal" | "standard" | "service" | "full";
 
 export interface Settings {
   profile: ProfileName;
@@ -27,13 +27,13 @@ const DEFAULT_SETTINGS: Settings = {
 };
 
 const settingsSchema = z.object({
-  profile: z.enum(["minimal", "standard", "full"]).default("full"),
+  profile: z.enum(["minimal", "standard", "service", "full"]).default("full"),
   disabledTools: z.array(z.string()).default([]),
   customSettings: z.record(z.unknown()).optional(),
 });
 
 function isProfileName(value: string | undefined): value is ProfileName {
-  return value === "minimal" || value === "standard" || value === "full";
+  return value === "minimal" || value === "standard" || value === "service" || value === "full";
 }
 
 const PROFILES: Record<ProfileName, string[]> = {
@@ -55,6 +55,22 @@ const PROFILES: Record<ProfileName, string[]> = {
     "add_notebook",
     "update_notebook",
     "search_notebooks",
+  ],
+  // Unattended service consumers (for example a translation worker): grounded
+  // questions, source inventory and readiness only. Authentication, cleanup,
+  // ingestion and library mutation stay with the operator.
+  service: [
+    "ask_question",
+    "get_health",
+    "get_readiness",
+    "list_notebooks",
+    "get_notebook",
+    "list_sources",
+    "get_source",
+    "get_source_status",
+    "list_sessions",
+    "reset_session",
+    "close_session",
   ],
   full: ["*"], // All tools
 };

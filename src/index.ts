@@ -56,6 +56,47 @@ import { hashLogValue, log } from "./utils/logger.js";
 import { APP_VERSION } from "./version.js";
 import { validateToolArguments } from "./tools/validation.js";
 import { classifyError } from "./errors.js";
+import { NotebookOperationCoordinator } from "./coordination/operation-coordinator.js";
+import { normalizeNotebookUrl } from "./notebooklm/url.js";
+import { enforceNotebookPolicy, enforceToolPolicy, parseAllowedNotebooks } from "./tools/policy.js";
+
+/**
+ * Tools that drive the shared Chrome profile. They run one at a time per
+ * Google principal through the shared coordinator, whichever MCP connection
+ * they arrive on. Library-only tools and close_session stay concurrent.
+ */
+const BROWSER_TOOLS = new Set([
+  "ask_question",
+  "get_readiness",
+  "list_account_notebooks",
+  "import_account_notebook",
+  "sync_library",
+  "reset_session",
+  "setup_auth",
+  "re_auth",
+  "add_source",
+  "list_sources",
+  "get_source",
+  "get_source_status",
+  "batch_add_sources",
+  "generate_artifact",
+  "get_artifact_status",
+  "download_artifact",
+  "generate_audio",
+  "get_audio_status",
+  "download_audio",
+]);
+
+function notebookLabel(args: Record<string, unknown>): string | undefined {
+  if (typeof args.notebook_url === "string") {
+    try {
+      return normalizeNotebookUrl(args.notebook_url);
+    } catch {
+      return undefined;
+    }
+  }
+  return typeof args.notebook_id === "string" ? `library:${args.notebook_id}` : undefined;
+}
 
 /**
  * Server-level instructions consumed by MCP clients during initialization.
@@ -99,6 +140,15 @@ back as \`session_id\` on later \`ask_question\` calls to maintain a
 conversational context (NotebookLM uses session-RAG so follow-ups get
 sharper). \`list_sessions\` enumerates live sessions; \`reset_session\`
 clears chat history (same id), \`close_session\` ends a session.
+
+## Service use and turn safety
+
+Browser tools run one at a time per Google account across all connections.
+A question NotebookLM accepted is never re-sent: if its answer cannot be
+recovered, \`ask_question\` fails with \`SUBMISSION_INDETERMINATE\` and does not
+retry. Pass \`fresh_conversation: true\` for an isolated turn (NotebookLM shares
+one chat per notebook across tabs). \`get_readiness\` checks live access
+without asking a question.
 
 ## Source ingestion (multi-source)
 
@@ -163,28 +213,42 @@ class NotebookLMMCPServer {
   private resourceHandlers: ResourceHandlers;
   private settingsManager: SettingsManager;
   private toolDefinitions: Tool[];
+  private allowedToolNames: ReadonlySet<string>;
+  private allowedNotebooks: ReadonlySet<string> | null;
+  private coordinator: NotebookOperationCoordinator;
   private connectedServers = new Set<Server>();
   private httpHandle?: HttpTransportHandle;
 
-  constructor() {
+  constructor(principal = "default") {
     // Initialize managers shared by all MCP protocol sessions.
     this.authManager = new AuthManager();
     this.sessionManager = new SessionManager(this.authManager);
     this.library = new NotebookLibrary();
     this.settingsManager = new SettingsManager();
     this.artifactStore = new ArtifactStore();
+    // One coordinator per process: the Chrome profile belongs to a single
+    // Google principal, whatever MCP connection a request arrives on.
+    this.coordinator = new NotebookOperationCoordinator(principal, {
+      maxQueue: CONFIG.maxQueuedOperations,
+    });
 
     this.toolHandlers = new ToolHandlers(
       this.sessionManager,
       this.authManager,
       this.library,
       "local-stdio-client",
-      this.artifactStore
+      this.artifactStore,
+      this.coordinator
     );
     this.resourceHandlers = new ResourceHandlers(this.library);
 
     const allTools = buildToolDefinitions() as Tool[];
     this.toolDefinitions = this.settingsManager.filterTools(allTools);
+    this.allowedToolNames = new Set(this.toolDefinitions.map((tool) => tool.name));
+    this.allowedNotebooks = parseAllowedNotebooks();
+    if (this.allowedNotebooks) {
+      log.info(`  Notebook allowlist: ${this.allowedNotebooks.size} notebook(s)`);
+    }
 
     this.setupShutdownHandlers();
 
@@ -222,7 +286,8 @@ class NotebookLMMCPServer {
       this.authManager,
       this.library,
       ownerId,
-      this.artifactStore
+      this.artifactStore,
+      this.coordinator
     );
     this.setupHandlers(server, toolHandlers);
     this.connectedServers.add(server);
@@ -280,304 +345,314 @@ class NotebookLMMCPServer {
       };
 
       try {
+        enforceToolPolicy(name, this.allowedToolNames);
         const args = validateToolArguments(name, rawArgs);
-        let result;
+        enforceNotebookPolicy(name, args, this.allowedNotebooks);
 
-        switch (name) {
-          case "ask_question":
-            result = await toolHandlers.handleAskQuestion(
-              args as {
-                question: string;
-                session_id?: string;
-                notebook_id?: string;
-                notebook_url?: string;
-                show_browser?: boolean;
-                source_format?: "none" | "inline" | "footnotes" | "json";
-                clean?: boolean;
-                max_length?: number;
-              },
-              sendProgress,
-              extra.signal
-            );
-            break;
+        const execute = async () => {
+          let result;
+          switch (name) {
+            case "ask_question":
+              result = await toolHandlers.handleAskQuestion(
+                args as {
+                  question: string;
+                  session_id?: string;
+                  notebook_id?: string;
+                  notebook_url?: string;
+                  show_browser?: boolean;
+                  source_format?: "none" | "inline" | "footnotes" | "json";
+                  clean?: boolean;
+                  max_length?: number;
+                  fresh_conversation?: boolean;
+                },
+                sendProgress,
+                extra.signal
+              );
+              break;
 
-          case "add_notebook":
-            result = await toolHandlers.handleAddNotebook(
-              args as {
-                url: string;
-                name: string;
-                description: string;
-                topics: string[];
-                content_types?: string[];
-                use_cases?: string[];
-                tags?: string[];
-              }
-            );
-            break;
+            case "get_readiness":
+              result = await toolHandlers.handleGetReadiness(
+                args as {
+                  notebook_id?: string;
+                  check_notebook?: boolean;
+                  include_sources?: boolean;
+                },
+                extra.signal
+              );
+              break;
 
-          case "list_notebooks":
-            result = await toolHandlers.handleListNotebooks();
-            break;
+            case "add_notebook":
+              result = await toolHandlers.handleAddNotebook(
+                args as {
+                  url: string;
+                  name: string;
+                  description: string;
+                  topics: string[];
+                  content_types?: string[];
+                  use_cases?: string[];
+                  tags?: string[];
+                }
+              );
+              break;
 
-          case "list_account_notebooks":
-            result = await toolHandlers.handleListAccountNotebooks(extra.signal);
-            break;
+            case "list_notebooks":
+              result = await toolHandlers.handleListNotebooks();
+              break;
 
-          case "import_account_notebook":
-            result = await toolHandlers.handleImportAccountNotebook(
-              args as {
-                google_notebook_id: string;
-                description?: string;
-                topics?: string[];
-                content_types?: string[];
-                use_cases?: string[];
-                tags?: string[];
-              },
-              extra.signal
-            );
-            break;
+            case "list_account_notebooks":
+              result = await toolHandlers.handleListAccountNotebooks(extra.signal);
+              break;
 
-          case "sync_library":
-            result = await toolHandlers.handleSyncLibrary(
-              args as { apply?: boolean },
-              extra.signal
-            );
-            break;
+            case "import_account_notebook":
+              result = await toolHandlers.handleImportAccountNotebook(
+                args as {
+                  google_notebook_id: string;
+                  description?: string;
+                  topics?: string[];
+                  content_types?: string[];
+                  use_cases?: string[];
+                  tags?: string[];
+                },
+                extra.signal
+              );
+              break;
 
-          case "get_notebook":
-            result = await toolHandlers.handleGetNotebook(args as { id: string });
-            break;
+            case "sync_library":
+              result = await toolHandlers.handleSyncLibrary(
+                args as { apply?: boolean },
+                extra.signal
+              );
+              break;
 
-          case "select_notebook":
-            result = await toolHandlers.handleSelectNotebook(args as { id: string });
-            break;
+            case "get_notebook":
+              result = await toolHandlers.handleGetNotebook(args as { id: string });
+              break;
 
-          case "update_notebook":
-            result = await toolHandlers.handleUpdateNotebook(
-              args as {
-                id: string;
-                name?: string;
-                description?: string;
-                topics?: string[];
-                content_types?: string[];
-                use_cases?: string[];
-                tags?: string[];
-                url?: string;
-              }
-            );
-            break;
+            case "select_notebook":
+              result = await toolHandlers.handleSelectNotebook(args as { id: string });
+              break;
 
-          case "remove_notebook":
-            result = await toolHandlers.handleRemoveNotebook(args as { id: string });
-            break;
+            case "update_notebook":
+              result = await toolHandlers.handleUpdateNotebook(
+                args as {
+                  id: string;
+                  name?: string;
+                  description?: string;
+                  topics?: string[];
+                  content_types?: string[];
+                  use_cases?: string[];
+                  tags?: string[];
+                  url?: string;
+                }
+              );
+              break;
 
-          case "search_notebooks":
-            result = await toolHandlers.handleSearchNotebooks(args as { query: string });
-            break;
+            case "remove_notebook":
+              result = await toolHandlers.handleRemoveNotebook(args as { id: string });
+              break;
 
-          case "get_library_stats":
-            result = await toolHandlers.handleGetLibraryStats();
-            break;
+            case "search_notebooks":
+              result = await toolHandlers.handleSearchNotebooks(args as { query: string });
+              break;
 
-          case "list_sessions":
-            result = await toolHandlers.handleListSessions();
-            break;
+            case "get_library_stats":
+              result = await toolHandlers.handleGetLibraryStats();
+              break;
 
-          case "close_session":
-            result = await toolHandlers.handleCloseSession(args as { session_id: string });
-            break;
+            case "list_sessions":
+              result = await toolHandlers.handleListSessions();
+              break;
 
-          case "reset_session":
-            result = await toolHandlers.handleResetSession(
-              args as { session_id: string },
-              extra.signal
-            );
-            break;
+            case "close_session":
+              result = await toolHandlers.handleCloseSession(args as { session_id: string });
+              break;
 
-          case "get_health":
-            result = await toolHandlers.handleGetHealth();
-            break;
+            case "reset_session":
+              result = await toolHandlers.handleResetSession(
+                args as { session_id: string },
+                extra.signal
+              );
+              break;
 
-          case "setup_auth":
-            result = await toolHandlers.handleSetupAuth(
-              args as { show_browser?: boolean },
-              sendProgress,
-              extra.signal
-            );
-            break;
+            case "get_health":
+              result = await toolHandlers.handleGetHealth();
+              break;
 
-          case "re_auth":
-            result = await toolHandlers.handleReAuth(
-              args as { show_browser?: boolean },
-              sendProgress,
-              extra.signal
-            );
-            break;
+            case "setup_auth":
+              result = await toolHandlers.handleSetupAuth(
+                args as { show_browser?: boolean },
+                sendProgress,
+                extra.signal
+              );
+              break;
 
-          case "cleanup_data":
-            result = await toolHandlers.handleCleanupData(
-              args as {
-                confirm: boolean;
-                preserve_library?: boolean;
-                preview_token?: string;
-              }
-            );
-            break;
+            case "re_auth":
+              result = await toolHandlers.handleReAuth(
+                args as { show_browser?: boolean },
+                sendProgress,
+                extra.signal
+              );
+              break;
 
-          case "add_source":
-            result = await toolHandlers.handleAddSource(
-              args as {
-                type: "url" | "text" | "youtube";
-                content: string;
-                title?: string;
-                session_id?: string;
-                notebook_id?: string;
-                notebook_url?: string;
-              },
-              extra.signal
-            );
-            break;
+            case "cleanup_data":
+              result = await toolHandlers.handleCleanupData(
+                args as {
+                  confirm: boolean;
+                  preserve_library?: boolean;
+                  preview_token?: string;
+                }
+              );
+              break;
 
-          case "list_sources":
-            result = await toolHandlers.handleListSources(
-              args as {
-                session_id?: string;
-                notebook_id?: string;
-                notebook_url?: string;
-                show_browser?: boolean;
-              },
-              extra.signal
-            );
-            break;
-
-          case "get_source":
-          case "get_source_status":
-            result = await toolHandlers.handleGetSource(
-              args as {
-                source_id?: string;
-                name?: string;
-                session_id?: string;
-                notebook_id?: string;
-                notebook_url?: string;
-                show_browser?: boolean;
-              },
-              extra.signal
-            );
-            break;
-
-          case "batch_add_sources":
-            result = await toolHandlers.handleBatchAddSources(
-              args as {
-                sources: Array<{
+            case "add_source":
+              result = await toolHandlers.handleAddSource(
+                args as {
                   type: "url" | "text" | "youtube";
                   content: string;
                   title?: string;
-                }>;
-                stop_on_error?: boolean;
-                session_id?: string;
-                notebook_id?: string;
-                notebook_url?: string;
-                show_browser?: boolean;
-              },
-              extra.signal
-            );
-            break;
-
-          case "generate_artifact":
-            result = await toolHandlers.handleGenerateArtifact(
-              args as {
-                type: "audio_overview";
-                custom_prompt?: string;
-                wait_for_completion?: boolean;
-                timeout_ms?: number;
-                session_id?: string;
-                notebook_id?: string;
-                notebook_url?: string;
-                show_browser?: boolean;
-              },
-              extra.signal
-            );
-            break;
-
-          case "list_artifacts":
-            result = await toolHandlers.handleListArtifacts(
-              args as { notebook_id?: string; notebook_url?: string }
-            );
-            break;
-
-          case "get_artifact_status":
-            result = await toolHandlers.handleGetArtifactStatus(
-              args as { job_id: string; show_browser?: boolean },
-              extra.signal
-            );
-            break;
-
-          case "download_artifact":
-            result = await toolHandlers.handleDownloadArtifact(
-              args as { job_id: string; destination_dir: string; show_browser?: boolean },
-              extra.signal
-            );
-            break;
-
-          case "generate_audio":
-            result = await toolHandlers.handleGenerateAudio(
-              args as {
-                custom_prompt?: string;
-                timeout_ms?: number;
-                wait_for_completion?: boolean;
-                session_id?: string;
-                notebook_id?: string;
-                notebook_url?: string;
-                show_browser?: boolean;
-              },
-              extra.signal
-            );
-            break;
-
-          case "get_audio_status":
-            result = await toolHandlers.handleGetAudioStatus(
-              args as {
-                session_id?: string;
-                notebook_id?: string;
-                notebook_url?: string;
-                show_browser?: boolean;
-              },
-              extra.signal
-            );
-            break;
-
-          case "download_audio":
-            result = await toolHandlers.handleDownloadAudio(
-              args as {
-                destination_dir: string;
-                session_id?: string;
-                notebook_id?: string;
-                notebook_url?: string;
-                show_browser?: boolean;
-              },
-              extra.signal
-            );
-            break;
-
-          default:
-            log.error(`❌ [MCP] Unknown tool: ${name}`);
-            return {
-              content: [
-                {
-                  type: "text",
-                  text: JSON.stringify(
-                    {
-                      success: false,
-                      error: `Unknown tool: ${name}`,
-                    },
-                    null,
-                    2
-                  ),
+                  session_id?: string;
+                  notebook_id?: string;
+                  notebook_url?: string;
                 },
-              ],
-              isError: true,
-            };
-        }
+                extra.signal
+              );
+              break;
+
+            case "list_sources":
+              result = await toolHandlers.handleListSources(
+                args as {
+                  session_id?: string;
+                  notebook_id?: string;
+                  notebook_url?: string;
+                  show_browser?: boolean;
+                },
+                extra.signal
+              );
+              break;
+
+            case "get_source":
+            case "get_source_status":
+              result = await toolHandlers.handleGetSource(
+                args as {
+                  source_id?: string;
+                  name?: string;
+                  session_id?: string;
+                  notebook_id?: string;
+                  notebook_url?: string;
+                  show_browser?: boolean;
+                },
+                extra.signal
+              );
+              break;
+
+            case "batch_add_sources":
+              result = await toolHandlers.handleBatchAddSources(
+                args as {
+                  sources: Array<{
+                    type: "url" | "text" | "youtube";
+                    content: string;
+                    title?: string;
+                  }>;
+                  stop_on_error?: boolean;
+                  session_id?: string;
+                  notebook_id?: string;
+                  notebook_url?: string;
+                  show_browser?: boolean;
+                },
+                extra.signal
+              );
+              break;
+
+            case "generate_artifact":
+              result = await toolHandlers.handleGenerateArtifact(
+                args as {
+                  type: "audio_overview";
+                  custom_prompt?: string;
+                  wait_for_completion?: boolean;
+                  timeout_ms?: number;
+                  session_id?: string;
+                  notebook_id?: string;
+                  notebook_url?: string;
+                  show_browser?: boolean;
+                },
+                extra.signal
+              );
+              break;
+
+            case "list_artifacts":
+              result = await toolHandlers.handleListArtifacts(
+                args as { notebook_id?: string; notebook_url?: string }
+              );
+              break;
+
+            case "get_artifact_status":
+              result = await toolHandlers.handleGetArtifactStatus(
+                args as { job_id: string; show_browser?: boolean },
+                extra.signal
+              );
+              break;
+
+            case "download_artifact":
+              result = await toolHandlers.handleDownloadArtifact(
+                args as { job_id: string; destination_dir: string; show_browser?: boolean },
+                extra.signal
+              );
+              break;
+
+            case "generate_audio":
+              result = await toolHandlers.handleGenerateAudio(
+                args as {
+                  custom_prompt?: string;
+                  timeout_ms?: number;
+                  wait_for_completion?: boolean;
+                  session_id?: string;
+                  notebook_id?: string;
+                  notebook_url?: string;
+                  show_browser?: boolean;
+                },
+                extra.signal
+              );
+              break;
+
+            case "get_audio_status":
+              result = await toolHandlers.handleGetAudioStatus(
+                args as {
+                  session_id?: string;
+                  notebook_id?: string;
+                  notebook_url?: string;
+                  show_browser?: boolean;
+                },
+                extra.signal
+              );
+              break;
+
+            case "download_audio":
+              result = await toolHandlers.handleDownloadAudio(
+                args as {
+                  destination_dir: string;
+                  session_id?: string;
+                  notebook_id?: string;
+                  notebook_url?: string;
+                  show_browser?: boolean;
+                },
+                extra.signal
+              );
+              break;
+
+            default:
+              log.error(`❌ [MCP] Unknown tool: ${name}`);
+              throw new Error(`Unknown tool: ${name}`);
+          }
+          return result;
+        };
+
+        const result = BROWSER_TOOLS.has(name)
+          ? await this.coordinator.run(
+              { operation: name, notebook: notebookLabel(args) },
+              execute,
+              extra.signal
+            )
+          : await execute();
 
         const payload =
           result.success === false && result.error && !result.error_details
@@ -649,6 +724,7 @@ class NotebookLMMCPServer {
       watchdog.unref();
 
       try {
+        this.coordinator.drain();
         if (this.httpHandle) {
           await this.httpHandle.close();
           this.httpHandle = undefined;
@@ -709,6 +785,10 @@ class NotebookLMMCPServer {
         port: options.port,
         host: options.host,
         ...parseHttpEnvironmentOptions(),
+        readiness: async () => ({
+          auth_state_present: await this.authManager.hasSavedState().catch(() => false),
+          queue: this.coordinator.snapshot(),
+        }),
         connect: async (transport) => {
           const server = this.createProtocolServer();
           try {
@@ -774,7 +854,7 @@ async function main() {
 
   try {
     const transportOptions = parseTransportOptions(args);
-    const server = new NotebookLMMCPServer();
+    const server = new NotebookLMMCPServer(account ?? "default");
     await server.start(transportOptions);
   } catch (error) {
     log.error(`💥 Fatal error starting server: ${error}`);

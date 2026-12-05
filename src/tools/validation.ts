@@ -90,6 +90,7 @@ const schemas: Record<string, z.ZodType<Record<string, unknown>>> = {
       source_format: z.enum(["none", "inline", "footnotes", "json"]).optional(),
       clean: z.boolean().optional(),
       max_length: z.number().int().min(100).max(100_000).optional(),
+      fresh_conversation: z.boolean().optional(),
       show_browser: z.boolean().optional(),
       browser_options: browserOptionsSchema,
     })
@@ -139,6 +140,13 @@ const schemas: Record<string, z.ZodType<Record<string, unknown>>> = {
   close_session: z.object({ session_id: sessionId }).strict(),
   reset_session: z.object({ session_id: sessionId }).strict(),
   get_health: emptySchema,
+  get_readiness: z
+    .object({
+      notebook_id: notebookId.optional(),
+      check_notebook: z.boolean().optional(),
+      include_sources: z.boolean().optional(),
+    })
+    .strict(),
   setup_auth: z
     .object({ show_browser: z.boolean().optional(), browser_options: browserOptionsSchema })
     .strict(),

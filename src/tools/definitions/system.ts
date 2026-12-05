@@ -34,6 +34,37 @@ export const systemTools: Tool[] = [
     },
   },
   {
+    name: "get_readiness",
+    description:
+      "Readiness probe for services. Reports the shared browser queue and, " +
+      "when `check_notebook` is true (default), opens the notebook and " +
+      "verifies the Google session and a visible chat input. It never types " +
+      "or submits a question, so it does not spend chat quota. `ready` is " +
+      "true only when every performed check passed.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        notebook_id: {
+          type: "string",
+          description: "Library notebook id. Defaults to the active notebook.",
+        },
+        check_notebook: {
+          type: "boolean",
+          description: "Open the notebook to verify live access (default: true).",
+        },
+        include_sources: {
+          type: "boolean",
+          description: "Also count the notebook's sources and indexing states (default: false).",
+        },
+      },
+    },
+    annotations: {
+      title: "Get service readiness",
+      readOnlyHint: true,
+      openWorldHint: true,
+    },
+  },
+  {
     name: "setup_auth",
     description:
       "Open a browser window for first-time Google login. Active MCP browser " +

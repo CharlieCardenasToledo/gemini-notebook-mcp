@@ -20,6 +20,7 @@ import { humanType, randomDelay, randomInt } from "../utils/stealth-utils.js";
 import {
   waitForStableAnswer,
   snapshotPriorAnswers,
+  settleChatHistory,
   dismissUnexpectedOverlay,
 } from "../notebooklm/chat.js";
 import { Selectors, findVisibleSelector, joinAlt } from "../notebooklm/selectors.js";
@@ -47,7 +48,13 @@ import {
 import { getRuntimeConfig } from "../config.js";
 import { hashLogValue, log } from "../utils/logger.js";
 import type { SessionInfo, ProgressCallback } from "../types.js";
-import { RateLimitError, UiChangedError } from "../errors.js";
+import {
+  OperationCancelledError,
+  RateLimitError,
+  SubmissionIndeterminateError,
+  UiChangedError,
+  type TurnState,
+} from "../errors.js";
 import {
   runWithOperationBoundary,
   throwIfAborted,
@@ -56,6 +63,20 @@ import {
 
 interface BrowserOperationOptions extends OperationBoundaryOptions {
   retryRecoverable?: boolean;
+  /** Evaluated before a recovery retry; returning false forbids it. */
+  canRetry?: () => boolean;
+}
+
+/**
+ * Mutable record of how far one ask_question turn progressed. The handler
+ * reads it after a failure to decide whether an automatic retry is safe.
+ */
+export interface TurnTracker {
+  state: TurnState;
+}
+
+export function createTurnTracker(): TurnTracker {
+  return { state: "not_submitted" };
 }
 
 /** Sessions that never answered a question are reclaimed after this idle time. */
@@ -419,18 +440,26 @@ export class BrowserSession {
     question: string,
     format: SourceFormat,
     sendProgress?: ProgressCallback,
-    signal?: AbortSignal
+    signal?: AbortSignal,
+    turn: TurnTracker = createTurnTracker()
   ): Promise<ExtractCitationsResult> {
     return await this.runExclusive(async () => {
-      const answer = await this.askUnlocked(question, sendProgress, signal);
-      return await this.extractCitationsUnlocked(answer, format, signal);
+      try {
+        const answer = await this.askUnlocked(question, sendProgress, signal, turn);
+        const extracted = await this.extractCitationsUnlocked(answer, format, signal);
+        turn.state = "citations_extracted";
+        return extracted;
+      } catch (error) {
+        throw toTurnAwareError(error, turn);
+      }
     }, signal);
   }
 
   private async askUnlocked(
     question: string,
     sendProgress?: ProgressCallback,
-    signal?: AbortSignal
+    signal?: AbortSignal,
+    turn: TurnTracker = createTurnTracker()
   ): Promise<string> {
     const config = getRuntimeConfig();
     const askOnce = async (page: Page): Promise<string> => {
@@ -490,6 +519,9 @@ export class BrowserSession {
         await submitButton.click();
       }
 
+      // From here on NotebookLM owns the turn: never type it again.
+      turn.state = "submitted";
+
       await randomDelay(250, 500);
 
       // Wait for the response with streaming-stability detection (issue #43).
@@ -497,16 +529,35 @@ export class BrowserSession {
       // HTTP calls cannot overwrite one another's limits.
       log.info(`  ⏳ Waiting for the completed response for this turn...`);
       await sendProgress?.("Waiting for NotebookLM final response...", 3, 5);
-      const answer = await waitForStableAnswer(page, {
+      let answer = await waitForStableAnswer(page, {
         question,
         timeoutMs: config.answerTimeoutMs,
         pollIntervalMs: 750,
         ignoreTexts: existingResponses,
       });
 
-      if (!answer) {
-        throw new Error("Timeout waiting for response from NotebookLM");
+      if (!answer && !signal?.aborted) {
+        // The turn was already accepted. Look for its answer on the same page
+        // (correlated by the submitted question) instead of re-sending it.
+        log.warning(
+          `  ⏱️  No answer after ${config.answerTimeoutMs}ms; recovering the submitted turn for up to ${config.answerRecoveryMs}ms`
+        );
+        await sendProgress?.("Recovering the submitted turn...", 3, 5);
+        answer = await waitForStableAnswer(page, {
+          question,
+          timeoutMs: config.answerRecoveryMs,
+          pollIntervalMs: 1_000,
+          ignoreTexts: existingResponses,
+        });
       }
+
+      if (!answer) {
+        throw new SubmissionIndeterminateError(
+          "submitted",
+          "timeout waiting for response from NotebookLM after recovery"
+        );
+      }
+      turn.state = "answer_observed";
 
       // Check for rate limit errors AFTER receiving answer
       log.info(`  🔍 Checking for rate limit errors...`);
@@ -528,8 +579,28 @@ export class BrowserSession {
     await sendProgress?.("Verifying authentication...", 2, 5);
     return await this.withAuthenticatedNotebookPage("ask_question", askOnce, {
       signal,
-      timeoutMs: config.answerTimeoutMs + 60_000,
+      timeoutMs: config.answerTimeoutMs + config.answerRecoveryMs + 60_000,
+      // A browser crash before submission may be retried on a fresh page; after
+      // submission a retry would duplicate the turn.
+      canRetry: () => turn.state === "not_submitted",
     });
+  }
+
+  /**
+   * Readiness probe: open (or reuse) the notebook page, verify authentication
+   * and a visible chat input. Never types or submits anything, so it does not
+   * spend chat quota.
+   */
+  async verifyReady(signal?: AbortSignal): Promise<{ chat_input_visible: boolean }> {
+    return await this.runExclusive(
+      () =>
+        this.withAuthenticatedNotebookPage(
+          "readiness",
+          async () => ({ chat_input_visible: (await this.findChatInput()) !== null }),
+          { signal, timeoutMs: 90_000 }
+        ),
+      signal
+    );
   }
 
   /**
@@ -693,6 +764,7 @@ export class BrowserSession {
         if (
           attempt === 0 &&
           options.retryRecoverable !== false &&
+          options.canRetry?.() !== false &&
           isRecoverableBrowserOperationError(error)
         ) {
           log.warning(`  ♻️  Recovering browser before retrying ${operationName}`);
@@ -933,6 +1005,18 @@ export class BrowserSession {
       log.info(`🔄 [${hashLogValue(this.sessionId)}] Resetting chat history...`);
       const page = this.page as Page;
 
+      // An already-empty conversation is clean; some UI builds disable the
+      // "Clear chat history" item in that state.
+      await settleChatHistory(page);
+      const existing = page.locator(Selectors.chat.answerContainer);
+      if ((await existing.count()) === 0) {
+        await this.waitForNotebookLMReady();
+        this.messageCount = 0;
+        this.updateActivity();
+        log.success(`✅ [${hashLogValue(this.sessionId)}] Conversation already empty`);
+        return;
+      }
+
       // Reloading does not clear NotebookLM's server-side conversation. Use
       // the actual "Clear chat history" action exposed by the current UI.
       const optionsButton = page.locator(joinAlt(Selectors.chat.optionsButton)).first();
@@ -1099,6 +1183,23 @@ export class BrowserSession {
   isInitialized(): boolean {
     return this.initialized && this.page !== null;
   }
+}
+
+/**
+ * After submission, every failure except an explicit cancellation or a quota
+ * report means "we do not know what NotebookLM did with the turn".
+ */
+export function toTurnAwareError(error: unknown, turn: TurnTracker): unknown {
+  if (turn.state === "not_submitted") return error;
+  if (
+    error instanceof SubmissionIndeterminateError ||
+    error instanceof RateLimitError ||
+    error instanceof OperationCancelledError
+  ) {
+    return error;
+  }
+  const message = error instanceof Error ? error.message : String(error);
+  return new SubmissionIndeterminateError(turn.state, message, { cause: error });
 }
 
 function isRecoverableBrowserOperationError(error: unknown): boolean {

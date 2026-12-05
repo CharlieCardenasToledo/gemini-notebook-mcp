@@ -179,6 +179,7 @@ Routes:
 | `GET` | `/mcp` | SSE stream (uses `Mcp-Session-Id` header) |
 | `DELETE` | `/mcp` | Terminate a session |
 | `GET` | `/healthz` | Liveness probe |
+| `GET` | `/readyz` | Shared browser queue and auth-backup snapshot; never opens the browser |
 
 The server uses the MCP SDK's `StreamableHTTPServerTransport`, which manages session lifecycle through the `Mcp-Session-Id` response/request header. A new session is created when the first `POST /mcp` body is an `initialize` request; from then on the client must echo the returned `Mcp-Session-Id` on every request.
 
@@ -187,6 +188,34 @@ are isolated to the MCP client that created them. The Google account, Chrome
 profile, and local notebook library are still shared by one server process, so
 HTTP mode is a **single-user service**. Do not expose one process to mutually
 untrusted users; use a separate account/data directory/process per user.
+
+### Running as a service (v2.5)
+
+Every tool that drives the browser runs through one shared queue per Google
+account, whichever MCP connection it arrives on, so concurrent clients cannot
+capture each other's answers or citations. A question that NotebookLM has
+already accepted is never typed again: if its answer cannot be observed or
+recovered on the same page (`NOTEBOOKLM_ANSWER_RECOVERY_MS`, default 60 s),
+`ask_question` fails with `SUBMISSION_INDETERMINATE` and the next question on
+that notebook starts from a cleared, verified-empty conversation.
+
+```bash
+NOTEBOOKLM_PROFILE=service \
+NOTEBOOKLM_ALLOWED_NOTEBOOKS=shuar-release-1 \
+NOTEBOOKLM_AI_MARKER=false \
+npx @charlie.act7/gemini-notebook-mcp@latest --transport http --port 3000
+```
+
+| Variable | Effect |
+|---|---|
+| `NOTEBOOKLM_PROFILE=service` | Only questions, source inventory, sessions and readiness. Calls to any other tool are rejected with `TOOL_NOT_ALLOWED`, not just hidden. |
+| `NOTEBOOKLM_ALLOWED_NOTEBOOKS` | Comma-separated library ids. Notebook-scoped tools must pass one of them as `notebook_id`; `notebook_url` and the implicit active notebook are refused (`NOTEBOOK_NOT_ALLOWED`). |
+| `NOTEBOOKLM_ANSWER_RECOVERY_MS` | Extra wait for the answer of an already-submitted turn (default 60000). |
+| `NOTEBOOKLM_MAX_QUEUED_OPERATIONS` | Waiting browser operations before `QUEUE_FULL` (default 32). |
+
+Services should pass `fresh_conversation: true` to `ask_question`, read
+`answer_text` (no AI marker) and keep `_provenance`, and probe with
+`get_readiness` (opens the notebook, never asks) or `GET /readyz` (no browser).
 
 Default host is `127.0.0.1`. Binding to a non-loopback address is rejected
 unless `NOTEBOOKLM_HTTP_AUTH_TOKEN` is set. Clients then send
@@ -221,7 +250,7 @@ All tools below are registered in the current 2.x release and visible under the 
 
 | Tool | Purpose |
 |---|---|
-| `ask_question` | Ask a question against a notebook. Supports session reuse, citation extraction (`source_format`), and per-call browser overrides. Returns answer + `_provenance` envelope. |
+| `ask_question` | Ask a question against a notebook. Supports session reuse, citation extraction (`source_format`), `fresh_conversation`, and per-call browser overrides. Returns `answer`, `answer_text` (no AI marker), `turn_id`, `turn_state` and the `_provenance` envelope. |
 
 ### Sources & Studio
 
@@ -268,6 +297,7 @@ All tools below are registered in the current 2.x release and visible under the 
 | Tool | Purpose |
 |---|---|
 | `get_health` | Auth state, session count, configuration snapshot, troubleshooting hint. |
+| `get_readiness` | Service readiness: profile, shared queue and (by default) a live notebook check — authentication plus a visible chat input — without asking anything. |
 | `setup_auth` | First-time interactive Google login. |
 | `re_auth` | Wipe auth + log in again. |
 | `cleanup_data` | Preview + token-confirmed deletion limited to `NOTEBOOKLM_DATA_DIR`. `preserve_library=true` keeps `library.json`. |
@@ -280,12 +310,15 @@ Full per-tool schema and example invocations: [`docs/tools.md`](./docs/tools.md)
 
 ## Tool profiles
 
-Profiles trim the tool list to keep host-agent context budgets in check.
+Profiles trim the tool list to keep host-agent context budgets in check. Since
+2.5 they are also enforced at call time: a tool outside the active profile is
+rejected with `TOOL_NOT_ALLOWED` even when called by name.
 
 | Profile | Tools |
 |---|---|
 | `minimal` | `ask_question`, `get_health`, `list_notebooks`, `select_notebook`, `get_notebook` |
 | `standard` | `minimal` + `setup_auth`, `list_sessions`, `add_notebook`, `update_notebook`, `search_notebooks` |
+| `service` | `ask_question`, `get_health`, `get_readiness`, `list_notebooks`, `get_notebook`, `list_sources`, `get_source`, `get_source_status`, `list_sessions`, `reset_session`, `close_session` |
 | `full` (default) | every tool registered above |
 
 Set the profile persistently:

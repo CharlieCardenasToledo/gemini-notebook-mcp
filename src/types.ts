@@ -2,7 +2,7 @@
  * Global type definitions for NotebookLM MCP Server
  */
 
-import type { StructuredToolError } from "./errors.js";
+import type { StructuredToolError, TurnState } from "./errors.js";
 
 /**
  * Session information returned by the API
@@ -24,6 +24,16 @@ export interface AskQuestionResult {
   status: "success" | "error";
   question: string;
   answer?: string;
+  /**
+   * The answer without the AI-generated marker or follow-up reminder. Same
+   * text as `answer` otherwise; intended for schema validation by services.
+   */
+  answer_text?: string;
+  /** Unique id of this observed turn (server-generated, not from the model). */
+  turn_id?: string;
+  turn_state?: TurnState;
+  /** True when the server cleared and verified an empty conversation first. */
+  conversation_cleared?: boolean;
   error?: string;
   notebook_url: string;
   /** Library notebook used, when resolved from the library or the active notebook. */
@@ -80,6 +90,8 @@ export interface ToolResult<T = unknown> {
   data?: T;
   error?: string;
   error_details?: StructuredToolError;
+  /** ask_question only: how far the failed turn progressed. */
+  turn_state?: TurnState;
 }
 
 /**
