@@ -104,3 +104,17 @@ test("sanitizes UI controls while preserving paragraph spacing", () => {
     "Primer párrafo.\n\nSegundo párrafo.\n\n- Elemento"
   );
 });
+
+test("sanitizeAnswer drops the leading reasoning-panel label but keeps it in prose", () => {
+  assert.equal(
+    sanitizeAnswer("Thoughts\n\nEn shuar chicham, la traducción es:\n\nTsawárumek."),
+    "En shuar chicham, la traducción es:\n\nTsawárumek."
+  );
+  assert.equal(sanitizeAnswer("Pensamientos\nRespuesta."), "Respuesta.");
+  assert.equal(sanitizeAnswer("Thoughts"), "");
+  assert.equal(
+    sanitizeAnswer("Respuesta.\n\nThoughts\n\nOtra línea."),
+    "Respuesta.\n\nThoughts\n\nOtra línea."
+  );
+  assert.equal(sanitizeAnswer("Thoughts on the topic\nTexto."), "Thoughts on the topic\nTexto.");
+});
