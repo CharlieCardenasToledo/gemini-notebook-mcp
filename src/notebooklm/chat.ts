@@ -717,7 +717,8 @@ async function readFormattedAnswer(textElement: ReturnType<Page["locator"]>): Pr
  * Only isolated lines are removed — never inline content — so legitimate
  * answer prose with the same words ("more horizontal") is not touched.
  */
-const THOUGHTS_LABEL = /^(Thoughts?|Pensamientos?|Razonamiento|Gedanken|Pensées|Pensieri|Pensamentos)$/i;
+const THOUGHTS_LABEL =
+  /^(Thoughts?|Pensamientos?|Razonamiento|Gedanken|Pensées|Pensieri|Pensamentos)$/i;
 
 export function sanitizeAnswer(text: string): string {
   const lines = text
