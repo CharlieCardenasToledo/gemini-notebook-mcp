@@ -717,6 +717,9 @@ async function readFormattedAnswer(textElement: ReturnType<Page["locator"]>): Pr
  * Only isolated lines are removed — never inline content — so legitimate
  * answer prose with the same words ("more horizontal") is not touched.
  */
+const THOUGHTS_LABEL =
+  /^(Thoughts?|Pensamientos?|Razonamiento|Gedanken|Pensées|Pensieri|Pensamentos)$/i;
+
 export function sanitizeAnswer(text: string): string {
   const lines = text
     .replace(/\r/g, "")
@@ -733,6 +736,10 @@ export function sanitizeAnswer(text: string): string {
     }
 
     if (Selectors.uiControlLabels.has(line)) continue;
+
+    // The collapsed reasoning panel leaks only its header into `innerText`,
+    // always as the first line of the answer and never as answer prose.
+    if (kept.length === 0 && THOUGHTS_LABEL.test(line)) continue;
 
     // Drop lone digits or punctuation flanking a UI-control label
     // (typical citation-marker leak: ["1", "more_vert"]).
