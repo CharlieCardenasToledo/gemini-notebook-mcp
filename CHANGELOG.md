@@ -25,6 +25,7 @@ backend worker over Streamable HTTP).
 - Tool profiles are enforced at call time, not only in `tools/list`.
 - `ask_question` failures always include `error_details` and `turn_state`.
 - `reset_session` succeeds immediately when the conversation is already empty.
+- CI, publish and registry-smoke workflows pin `ubuntu-24.04`: `ubuntu-latest` moved to Ubuntu 26.04, where Patchright 1.56 cannot install Chromium.
 
 ### Removed
 
