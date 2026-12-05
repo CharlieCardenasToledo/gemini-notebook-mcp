@@ -83,7 +83,15 @@ export const Selectors = {
       'button.submit-button[aria-label*="verzend" i]',
       'button.submit-button[aria-label*="送信" i]',
     ],
+    // Since late 2026 "Clear chat history" lives in the notebook settings
+    // menu (more_vert in the header). The legacy chat-options labels are kept
+    // for older UI builds.
     optionsButton: [
+      'button[aria-label="Configuración del cuaderno"]',
+      'button[aria-label="Notebook settings"]',
+      'button[aria-label="Notebook options"]',
+      'button[aria-label*="cuaderno" i]:has(mat-icon:text-is("more_vert"))',
+      'button[aria-label*="notebook" i]:has(mat-icon:text-is("more_vert"))',
       'button[aria-label="Chat options"]',
       'button[aria-label="Opciones de chat"]',
       'button[aria-label="Optionen für den Chat"]',
@@ -103,16 +111,8 @@ export const Selectors = {
       '[role="menuitem"]:has-text("Chatgeschiedenis wissen")',
       '[role="menuitem"]:has-text("チャット履歴を削除")',
     ],
-    clearHistoryConfirmButton: [
-      'button:has-text("Clear")',
-      'button:has-text("Borrar")',
-      'button:has-text("Löschen")',
-      'button:has-text("Effacer")',
-      'button:has-text("Cancella")',
-      'button:has-text("Limpar")',
-      'button:has-text("Wissen")',
-      'button:has-text("削除")',
-    ],
+    /** Accessible name of the confirm button in the "clear chat history" dialog. */
+    clearHistoryConfirmName: /^\s*(Clear|Borrar|Löschen|Effacer|Cancella|Limpar|Wissen|削除)\s*$/,
     rateLimitContainers: [
       ".error-message",
       ".error-container",

@@ -5,6 +5,11 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+
+- `fresh_conversation` / `reset_session` failed against the current NotebookLM UI: "Clear chat history" moved from the chat options button to the notebook settings menu (`Configuración del cuaderno` / `Notebook settings`), and the confirmation dialog was missed because it animates in after a fixed 300 ms check and hidden dialogs also matched the confirm labels. The reset now opens the settings menu and polls for a visible confirm button by accessible name. Verified live on 2026-12-05.
 ## [2.5.0] - 2026-12-05
 
 Service hardening for unattended consumers (one Google account serving a
